@@ -70,9 +70,9 @@ function init() {
     depthRenderTarget = new THREE.RenderTarget(1024, 1024, {
         minFilter: THREE.NearestFilter,
         magFilter: THREE.NearestFilter,
-        format: THREE.DepthFormat,
-        type: THREE.FloatType, // High precision depth
     });
+    depthRenderTarget.depthTexture = new THREE.DepthTexture();
+    depthRenderTarget.depthTexture.type = THREE.FloatType;
 
     // 7. Initial Test Object
     loadTestObject();
@@ -136,7 +136,7 @@ function createRaycastMaterial() {
     // TSL 'mul' handles this based on types. 
     
     // View Space relative to scanner
-    const viewPos = scannerViewMatrix.mul(worldPos); 
+    const viewPos = scannerViewMatrix.mul(vec4(worldPos, 1.0)); 
     // Clip Space relative to scanner
     const clipPos = scannerProjectionMatrix.mul(viewPos);
 
