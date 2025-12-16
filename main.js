@@ -142,8 +142,8 @@ function createRaycastMaterial() {
     const screenUV = ndc.xy.mul(0.5).add(0.5);
 
     // 5. Sample the Depth Texture from the scanner's perspective
-    // Use float(0) for explicit LOD 0
-    const depthMap = texture(depthRenderTarget.depthTexture, screenUV, float(0));
+    // Use texture() with only 2 arguments (map, uv). The 3rd argument caused the null error.
+    const depthMap = texture(depthRenderTarget.depthTexture, screenUV);
     const scannedDepth = depthMap.r; // Depth is in R channel
 
     // 6. Calculate the current point's depth in the scanner's range (0..1)
