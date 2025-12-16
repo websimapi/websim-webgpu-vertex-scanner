@@ -73,6 +73,10 @@ function init() {
     });
     depthRenderTarget.depthTexture = new THREE.DepthTexture();
     depthRenderTarget.depthTexture.type = THREE.FloatType;
+    depthRenderTarget.depthTexture.minFilter = THREE.NearestFilter;
+    depthRenderTarget.depthTexture.magFilter = THREE.NearestFilter;
+    // Fix for TSL texture node reading .image properties which might be null on DepthTexture
+    depthRenderTarget.depthTexture.image = { width: 1024, height: 1024 };
 
     // 7. Initial Test Object
     loadTestObject();
