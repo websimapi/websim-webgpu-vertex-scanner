@@ -9,7 +9,6 @@ let observerCamera, scannerCamera; // Two cameras
 let controls;
 let activeCamera; // The one currently rendering to screen
 let scannerHelper;
-let isSyncing = true; // Default to real-time mode as requested
 
 // The objects
 let pointCloudGroup = new THREE.Group(); // The visible scatter plot
@@ -29,6 +28,13 @@ const _tmpLocal = new THREE.Vector3();
 const _tmpWorld = new THREE.Vector3();
 const _tmpNormal = new THREE.Vector3();
 const _viewDir = new THREE.Vector3();
+
+// Stats globals
+let lastTime = 0;
+let frameCount = 0;
+const fpsElem = document.getElementById('fps-val');
+const visElem = document.getElementById('vis-val');
+const totalElem = document.getElementById('total-val');
 
 function init() {
     const container = document.getElementById('canvas-container');
@@ -78,9 +84,6 @@ function init() {
     window.addEventListener('resize', onWindowResize);
     document.getElementById('toggle-view-btn').addEventListener('click', toggleCamera);
     document.getElementById('file-input').addEventListener('change', handleFileUpload);
-    document.getElementById('sync-toggle').addEventListener('change', (e) => {
-        isSyncing = e.target.checked;
-    });
 }
 
 function loadTestObject() {
@@ -101,10 +104,9 @@ function processGeometry(geometry) {
 
     // 1. Create Point Cloud (Scatter Plot)
     const pointGeo = new THREE.BufferGeometry();
-    pointGeo.setAttribute('position', geometry.getAttribute('position'));
 
     // Store original positions for visibility filtering
-    const srcAttr = pointGeo.getAttribute('position');
+    const srcAttr = geometry.getAttribute('position');
     basePositions = new Float32Array(srcAttr.array.length);
     basePositions.set(srcAttr.array);
 
@@ -117,9 +119,16 @@ function processGeometry(geometry) {
         baseNormals = null;
     }
 
+    // Create a dynamic buffer for the visible points
+    const positionAttribute = new THREE.BufferAttribute(new Float32Array(basePositions.length), 3);
+    positionAttribute.setUsage(THREE.DynamicDrawUsage);
+    pointGeo.setAttribute('position', positionAttribute);
+
     const pointMat = createRaycastMaterial();
     
     const points = new THREE.Points(pointGeo, pointMat);
+    points.frustumCulled = false; // Disable frustum culling as we manipulate points manually
+    pointGeo.setDrawRange(0, 0); // Start hidden until first update
     pointCloudGroup.add(points);
     scene.add(pointCloudGroup);
 }
@@ -170,7 +179,7 @@ function toggleCamera() {
         activeCamera = scannerCamera;
         controls.object = scannerCamera;
         scannerHelper.visible = false;
-        document.getElementById('status').innerText = "Viewing: Scanner Camera (Source)";
+        document.getElementById('status').innerText = "Viewing: Scanner Camera";
     } else {
         activeCamera = observerCamera;
         controls.object = observerCamera;
@@ -193,33 +202,31 @@ function onWindowResize() {
     renderer.setSize(width, height);
 }
 
-function updateVisiblePointsFromScanner() {
+function updateVisiblePoints(camera) {
     if (!basePositions || pointCloudGroup.children.length === 0) return;
 
     const points = pointCloudGroup.children[0];
     const geometry = points.geometry;
 
-    // Update scanner matrices
-    scannerCamera.updateMatrixWorld();
-    scannerCamera.updateProjectionMatrix();
+    // Update camera matrices
+    camera.updateMatrixWorld();
+    camera.updateProjectionMatrix();
 
-    scannerViewMatrix.copy(scannerCamera.matrixWorldInverse);
-    scannerProjectionMatrix.copy(scannerCamera.projectionMatrix);
-
-    // Build frustum from scanner camera
-    _projScreenMatrix.multiplyMatrices(scannerProjectionMatrix, scannerViewMatrix);
+    // Build frustum from active camera
+    _projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     _scannerFrustum.setFromProjectionMatrix(_projScreenMatrix);
 
     const worldMatrix = pointCloudGroup.matrixWorld;
     // Calculate normal matrix for transforming normals correctly
     const normalMatrix = new THREE.Matrix3().getNormalMatrix(worldMatrix);
     
-    // Get scanner position in world space
-    const scannerPos = new THREE.Vector3();
-    scannerCamera.getWorldPosition(scannerPos);
+    // Get camera position in world space
+    const camPos = new THREE.Vector3();
+    camera.getWorldPosition(camPos);
 
-    // Allocate a buffer to store only the visible vertices
-    const visiblePositions = new Float32Array(basePositions.length);
+    // Update the existing position attribute
+    const posAttribute = geometry.attributes.position;
+    const outPositions = posAttribute.array;
     let ptr = 0;
 
     for (let i = 0; i < basePositions.length; i += 3) {
@@ -248,11 +255,10 @@ function updateVisiblePointsFromScanner() {
                 // Transform normal to world space
                 _tmpNormal.applyMatrix3(normalMatrix);
 
-                // Vector from Point to Scanner
-                _viewDir.subVectors(scannerPos, _tmpWorld);
+                // Vector from Point to Camera
+                _viewDir.subVectors(camPos, _tmpWorld);
 
                 // If Dot Product > 0, face is visible. If < 0, it's facing away.
-                // Using 0 as strict cutoff.
                 if (_tmpNormal.dot(_viewDir) <= 0) {
                     isVisible = false;
                 }
@@ -260,19 +266,24 @@ function updateVisiblePointsFromScanner() {
 
             if (isVisible) {
                 // Keep the original local-space position in the geometry
-                visiblePositions[ptr] = _tmpLocal.x;
-                visiblePositions[ptr + 1] = _tmpLocal.y;
-                visiblePositions[ptr + 2] = _tmpLocal.z;
+                outPositions[ptr] = _tmpLocal.x;
+                outPositions[ptr + 1] = _tmpLocal.y;
+                outPositions[ptr + 2] = _tmpLocal.z;
                 ptr += 3;
             }
         }
     }
 
-    // Resize geometry to visible subset
-    const finalPositions = visiblePositions.subarray(0, ptr);
-    geometry.setAttribute('position', new THREE.BufferAttribute(finalPositions, 3));
-    geometry.setDrawRange(0, ptr / 3);
-    geometry.attributes.position.needsUpdate = true;
+    // Update range and flag
+    const count = ptr / 3;
+    geometry.setDrawRange(0, count);
+    posAttribute.needsUpdate = true;
+
+    // Update UI Stats (Vertex count)
+    if (visElem && totalElem) {
+        visElem.innerText = count.toLocaleString();
+        totalElem.innerText = (basePositions.length / 3).toLocaleString();
+    }
 }
 
 function animate() {
@@ -280,20 +291,27 @@ function animate() {
 
     controls.update();
 
-    // Sync Scanner to Observer if enabled and we are not currently controlling the scanner directly
-    if (isSyncing && activeCamera === observerCamera) {
-        scannerCamera.position.copy(observerCamera.position);
-        scannerCamera.quaternion.copy(observerCamera.quaternion);
-        scannerCamera.fov = observerCamera.fov;
-        scannerCamera.aspect = observerCamera.aspect;
-        scannerCamera.updateProjectionMatrix();
+    // Update scanner matrices if it's not the active one (so it updates even when observing)
+    if (activeCamera !== scannerCamera) {
+        scannerCamera.updateMatrixWorld();
     }
 
-    // Update which vertices are visible from the scanner camera
-    updateVisiblePointsFromScanner();
+    // Update which vertices are visible from the SCANNER camera always
+    updateVisiblePoints(scannerCamera);
 
-    // Only show helper if we are observing AND NOT syncing (since syncing puts helper on top of us)
-    scannerHelper.visible = (activeCamera === observerCamera) && !isSyncing;
+    // Only show helper if we are observing (shows the OTHER camera)
+    scannerHelper.visible = (activeCamera === observerCamera);
+    if (scannerHelper.visible) scannerHelper.update();
+
+    // FPS Counter
+    const now = performance.now();
+    frameCount++;
+    if (now >= lastTime + 1000) {
+        const fps = Math.round((frameCount * 1000) / (now - lastTime));
+        if (fpsElem) fpsElem.innerText = fps;
+        frameCount = 0;
+        lastTime = now;
+    }
 
     renderer.render(scene, activeCamera);
 }
