@@ -20,9 +20,6 @@ let basePositions = null;
 const scannerViewMatrix = new THREE.Matrix4();
 const scannerProjectionMatrix = new THREE.Matrix4();
 
-init();
-animate();
-
 function init() {
     const container = document.getElementById('canvas-container');
 
@@ -241,4 +238,8 @@ function animate() {
 
     renderer.render(scene, activeCamera);
 }
+
+// Call init and animate only after all constants and functions are defined
+init();
+animate();
 
