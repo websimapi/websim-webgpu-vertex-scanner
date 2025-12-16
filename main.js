@@ -99,46 +99,10 @@ function processGeometry(geometry) {
 }
 
 function createRaycastMaterial() {
-    const material = new THREE.ShaderMaterial({
-        uniforms: {
-            color: { value: new THREE.Color(0x00ffff) },
-            scannerViewMatrix: { value: scannerViewMatrix.clone() },
-            scannerProjectionMatrix: { value: scannerProjectionMatrix.clone() }
-        },
-        vertexShader: `
-            uniform mat4 scannerViewMatrix;
-            uniform mat4 scannerProjectionMatrix;
-
-            varying vec4 vScannerClip;
-
-            void main() {
-                vec4 worldPos = modelMatrix * vec4(position, 1.0);
-                vScannerClip = scannerProjectionMatrix * scannerViewMatrix * worldPos;
-
-                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-                gl_PointSize = 3.0;
-            }
-        `,
-        fragmentShader: `
-            uniform vec3 color;
-            varying vec4 vScannerClip;
-
-            void main() {
-                vec3 ndc = vScannerClip.xyz / vScannerClip.w;
-
-                vec2 uv = ndc.xy * 0.5 + 0.5;
-                float depth = ndc.z;
-
-                if (uv.x < 0.0 || uv.x > 1.0 ||
-                    uv.y < 0.0 || uv.y > 1.0 ||
-                    depth < 0.0 || depth > 1.0) {
-                    discard;
-                }
-
-                gl_FragColor = vec4(color, 1.0);
-            }
-        `,
-        transparent: false
+    const material = new THREE.PointsMaterial({
+        color: 0x00ffff,
+        size: 0.03,
+        sizeAttenuation: true
     });
 
     return material;
