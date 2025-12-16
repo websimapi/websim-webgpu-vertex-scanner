@@ -1,25 +1,21 @@
 import * as THREE from 'three';
-import { color, depth, texture, uniform, vec2, vec3, vec4, positionLocal, modelWorldMatrix, float, Break, If } from 'three/tsl';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 
-// --- Global State ---
+ // --- Global State ---
 let renderer, scene;
 let observerCamera, scannerCamera; // Two cameras
 let controls;
 let activeCamera; // The one currently rendering to screen
 let scannerHelper;
-let depthRenderTarget;
 
 // The objects
-let solidMeshGroup = new THREE.Group(); // Used for depth calculation (invisible to user)
 let pointCloudGroup = new THREE.Group(); // The visible scatter plot
 
-// Uniforms for TSL
-const scannerViewMatrix = uniform(new THREE.Matrix4());
-const scannerProjectionMatrix = uniform(new THREE.Matrix4());
-const scannerResolution = uniform(new THREE.Vector2());
+// Uniform values for shader
+const scannerViewMatrix = new THREE.Matrix4();
+const scannerProjectionMatrix = new THREE.Matrix4();
 
 init();
 animate();
@@ -65,20 +61,7 @@ function init() {
     dirLight.position.set(5, 10, 7);
     scene.add(dirLight);
 
-    // 6. Render Target for Depth Pass
-    // We render the SOLID mesh from the SCANNER camera into this.
-    depthRenderTarget = new THREE.RenderTarget(1024, 1024, {
-        minFilter: THREE.NearestFilter,
-        magFilter: THREE.NearestFilter,
-    });
-    depthRenderTarget.depthTexture = new THREE.DepthTexture();
-    depthRenderTarget.depthTexture.type = THREE.FloatType;
-    depthRenderTarget.depthTexture.minFilter = THREE.NearestFilter;
-    depthRenderTarget.depthTexture.magFilter = THREE.NearestFilter;
-    // Fix for TSL texture node reading .image properties which might be null on DepthTexture
-    depthRenderTarget.depthTexture.image = { width: 1024, height: 1024 };
-
-    // 7. Initial Test Object
+    // 6. Initial Test Object
     loadTestObject();
 
     // 8. Event Listeners
@@ -95,30 +78,19 @@ function loadTestObject() {
 // Convert Geometry to Scatter Plot + Solid Occluder
 function processGeometry(geometry) {
     // Clear old objects
-    solidMeshGroup.clear();
     pointCloudGroup.clear();
     
     // Ensure we are not adding duplicates if this function is called multiple times
-    scene.remove(solidMeshGroup);
     scene.remove(pointCloudGroup);
 
     // Center geometry
     geometry.center();
 
-    // 1. Create Solid Mesh (Occluder)
-    // This is rendered to the depth map but NOT the screen
-    const solidMat = new THREE.MeshBasicMaterial({ color: 0xffffff }); 
-    const solidMesh = new THREE.Mesh(geometry, solidMat);
-    solidMeshGroup.add(solidMesh);
-    
-    scene.add(solidMeshGroup);
-    solidMeshGroup.visible = false; 
-
-    // 2. Create Point Cloud (Scatter Plot)
+    // 1. Create Point Cloud (Scatter Plot)
     const pointGeo = new THREE.BufferGeometry();
     pointGeo.setAttribute('position', geometry.getAttribute('position'));
     
-    // TSL Material for Raycast Culling
+    // ShaderMaterial for Raycast Culling
     const pointMat = createRaycastMaterial();
     
     const points = new THREE.Points(pointGeo, pointMat);
@@ -127,70 +99,47 @@ function processGeometry(geometry) {
 }
 
 function createRaycastMaterial() {
-    // --- TSL Shader Logic ---
-    
-    // 1. Get current world position of the point
-    // We use manual calculation (Model Matrix * Local Position) to be safe and explicit
-    const worldPos = modelWorldMatrix.mul(vec4(positionLocal, 1.0));
+    const material = new THREE.ShaderMaterial({
+        uniforms: {
+            color: { value: new THREE.Color(0x00ffff) },
+            scannerViewMatrix: { value: scannerViewMatrix.clone() },
+            scannerProjectionMatrix: { value: scannerProjectionMatrix.clone() }
+        },
+        vertexShader: `
+            uniform mat4 scannerViewMatrix;
+            uniform mat4 scannerProjectionMatrix;
 
-    // 2. Project this world position into the SCANNER'S clip space
-    // View Space relative to scanner
-    const viewPos = scannerViewMatrix.mul(worldPos); 
-    // Clip Space relative to scanner
-    const clipPos = scannerProjectionMatrix.mul(viewPos);
+            varying vec4 vScannerClip;
 
-    // 3. Perspective Divide to get NDC
-    const ndc = clipPos.xyz.div(clipPos.w);
+            void main() {
+                vec4 worldPos = modelMatrix * vec4(position, 1.0);
+                vScannerClip = scannerProjectionMatrix * scannerViewMatrix * worldPos;
 
-    // 4. Convert NDC (-1 to 1) to UV (0 to 1)
-    const screenUV = ndc.xy.mul(0.5).add(0.5);
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                gl_PointSize = 3.0;
+            }
+        `,
+        fragmentShader: `
+            uniform vec3 color;
+            varying vec4 vScannerClip;
 
-    // 5. (Temporarily disabled) Depth Texture sampling from the scanner's perspective
-    // This previously caused a null reference when WebGPU tried to access the depth texture.
-    // const depthMap = texture(depthRenderTarget.depthTexture, screenUV);
-    // const scannedDepth = depthMap.r; // Depth is in R channel
+            void main() {
+                vec3 ndc = vScannerClip.xyz / vScannerClip.w;
 
-    // 6. Calculate the current point's depth in the scanner's range (0..1)
-    const currentPointDepth = clipPos.z.div(clipPos.w);
+                vec2 uv = ndc.xy * 0.5 + 0.5;
+                float depth = ndc.z;
 
-    // 7. Visibility Logic
-    // Conditions to HIDE the point:
-    
-    // A. Outside the scanner's field of view
-    const outside = screenUV.x.lessThan(0.0)
-        .or(screenUV.x.greaterThan(1.0))
-        .or(screenUV.y.lessThan(0.0))
-        .or(screenUV.y.greaterThan(1.0))
-        .or(currentPointDepth.lessThan(0.0))
-        .or(currentPointDepth.greaterThan(1.0));
+                if (uv.x < 0.0 || uv.x > 1.0 ||
+                    uv.y < 0.0 || uv.y > 1.0 ||
+                    depth < 0.0 || depth > 1.0) {
+                    discard;
+                }
 
-    // B. (Temporarily disabled) Occlusion Culling
-    // If point depth > scanned depth + bias, it's occluded (behind something)
-    // const bias = 0.005; // Bias to prevent self-occlusion artifacts
-    // const occluded = currentPointDepth.greaterThan(scannedDepth.add(bias));
-
-    // For now, we set occluded to "false" so we only cull by frustum.
-    const occluded = float(0.0).greaterThan(1.0); // always false
-
-    // We use a variable for alpha so we can modify it in the If block
-    const finalAlpha = float(1.0).toVar();
-
-    // If outside OR occluded, set alpha to 0
-    If( outside.or(occluded), () => {
-        finalAlpha.assign(0.0);
+                gl_FragColor = vec4(color, 1.0);
+            }
+        `,
+        transparent: false
     });
-
-    const material = new THREE.PointsNodeMaterial({
-        color: 0x00ffff,
-        size: 0.05,
-    });
-
-    // Apply color with dynamic alpha
-    material.colorNode = vec4(0.0, 1.0, 0.8, finalAlpha);
-    
-    // Use alphaTest to discard fragments with 0 alpha
-    material.alphaTest = 0.5; 
-    material.transparent = false; 
 
     return material;
 }
@@ -259,35 +208,26 @@ function animate() {
 
     controls.update();
 
-    // --- Step 1: Update Scanner Matrices for TSL ---
+    // Update scanner matrices
     scannerCamera.updateMatrixWorld();
     scannerCamera.updateProjectionMatrix();
 
-    scannerViewMatrix.value.copy(scannerCamera.matrixWorldInverse);
-    scannerProjectionMatrix.value.copy(scannerCamera.projectionMatrix);
+    scannerViewMatrix.copy(scannerCamera.matrixWorldInverse);
+    scannerProjectionMatrix.copy(scannerCamera.projectionMatrix);
 
-    // --- Step 2: Render Depth Pass ---
-    // Render the SOLID mesh (occluder) from the SCANNER'S point of view
-    // to generate the depth map.
-    
-    solidMeshGroup.visible = true;
-    pointCloudGroup.visible = false;
-    scannerHelper.visible = false; // Hide helper in depth map
+    // Push updated matrices into all point materials
+    pointCloudGroup.traverse((child) => {
+        if (child.isPoints && child.material && child.material.isShaderMaterial) {
+            child.material.uniforms.scannerViewMatrix.value.copy(scannerViewMatrix);
+            child.material.uniforms.scannerProjectionMatrix.value.copy(scannerProjectionMatrix);
+        }
+    });
 
-    // Save original settings
-    const currentRenderTarget = renderer.getRenderTarget();
-    
-    renderer.setRenderTarget(depthRenderTarget);
-    renderer.render(scene, scannerCamera);
-    renderer.setRenderTarget(currentRenderTarget);
-
-    // --- Step 3: Render Main Scene ---
-    solidMeshGroup.visible = false;
-    pointCloudGroup.visible = true;
-    
     // Only show helper if we are observing
-    if(activeCamera === observerCamera) {
+    if (activeCamera === observerCamera) {
         scannerHelper.visible = true;
+    } else {
+        scannerHelper.visible = false;
     }
 
     renderer.render(scene, activeCamera);
