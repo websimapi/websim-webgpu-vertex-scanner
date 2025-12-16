@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { color, depth, texture, uniform, vec2, vec4, positionWorld, modelWorldMatrix, float, Break, If } from 'three/tsl';
+import { color, depth, texture, uniform, vec2, vec3, vec4, positionLocal, modelWorldMatrix, float, Break, If } from 'three/tsl';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
@@ -93,6 +93,8 @@ function processGeometry(geometry) {
     // Clear old objects
     solidMeshGroup.clear();
     pointCloudGroup.clear();
+    
+    // Ensure we are not adding duplicates if this function is called multiple times
     scene.remove(solidMeshGroup);
     scene.remove(pointCloudGroup);
 
@@ -105,13 +107,10 @@ function processGeometry(geometry) {
     const solidMesh = new THREE.Mesh(geometry, solidMat);
     solidMeshGroup.add(solidMesh);
     
-    // We add it to the scene, but we will control its visibility manually during render loop
-    // or use layers. Using manual visibility is easier to understand here.
     scene.add(solidMeshGroup);
     solidMeshGroup.visible = false; 
 
     // 2. Create Point Cloud (Scatter Plot)
-    // We take the vertices from the geometry
     const pointGeo = new THREE.BufferGeometry();
     pointGeo.setAttribute('position', geometry.getAttribute('position'));
     
@@ -127,16 +126,12 @@ function createRaycastMaterial() {
     // --- TSL Shader Logic ---
     
     // 1. Get current world position of the point
-    const worldPos = positionWorld;
+    // We use manual calculation (Model Matrix * Local Position) to be safe and explicit
+    const worldPos = modelWorldMatrix.mul(vec4(positionLocal, 1.0));
 
     // 2. Project this world position into the SCANNER'S clip space
-    // manual matrix multiplication: projection * view * worldPos
-    // Note: In TSL, matrix multiplication order is typically vector * matrix if vector is row, 
-    // but Three.js math usually does Matrix * Vector. 
-    // TSL 'mul' handles this based on types. 
-    
     // View Space relative to scanner
-    const viewPos = scannerViewMatrix.mul(vec4(worldPos, 1.0)); 
+    const viewPos = scannerViewMatrix.mul(worldPos); 
     // Clip Space relative to scanner
     const clipPos = scannerProjectionMatrix.mul(viewPos);
 
@@ -147,29 +142,17 @@ function createRaycastMaterial() {
     const screenUV = ndc.xy.mul(0.5).add(0.5);
 
     // 5. Sample the Depth Texture from the scanner's perspective
-    // Note: We access the .depthTexture property of the renderTarget in the render loop
-    const depthMap = texture(depthRenderTarget.depthTexture, screenUV, 0); // LOD 0
-    const scannedDepth = depthMap.r; // Depth is usually in R channel or just float
+    // Use float(0) for explicit LOD 0
+    const depthMap = texture(depthRenderTarget.depthTexture, screenUV, float(0));
+    const scannedDepth = depthMap.r; // Depth is in R channel
 
     // 6. Calculate the current point's depth in the scanner's range (0..1)
-    // WebGL/WebGPU depth range is 0..1. 
-    // We need to match the non-linear depth buffer value.
-    // However, since we are comparing against a raw depth buffer, we should compare projected Z.
-    // clipPos.z / clipPos.w is the NDC z. 
-    // For WebGPU, standard Z range is 0..1, unlike WebGL's -1..1.
-    // Three.js handles this abstraction, but raw depth compare can be tricky.
-    
     const currentPointDepth = clipPos.z.div(clipPos.w);
 
     // 7. Visibility Logic
-    const colorOutput = vec4(0.0, 1.0, 0.8, 1.0); // Cyan dots default
-
-    // Conditions to DISCARD the point:
+    // Conditions to HIDE the point:
     
-    // A. Outside the scanner's field of view (frustum culling)
-    // If UV is < 0 or > 1, it's outside.
-    // Also check Z for near/far planes.
-    
+    // A. Outside the scanner's field of view
     const outside = screenUV.x.lessThan(0.0)
         .or(screenUV.x.greaterThan(1.0))
         .or(screenUV.y.lessThan(0.0))
@@ -178,80 +161,29 @@ function createRaycastMaterial() {
         .or(currentPointDepth.greaterThan(1.0));
 
     // B. Occlusion Culling
-    // If the point's depth is significantly greater than the scanned depth, 
-    // it means there is a surface in front of it (from the scanner's perspective).
-    // We add a small bias to prevent z-fighting (self-occlusion artifacts).
-    const bias = 0.001;
+    // If point depth > scanned depth + bias, it's occluded (behind something)
+    const bias = 0.005; // Bias to prevent self-occlusion artifacts
     const occluded = currentPointDepth.greaterThan(scannedDepth.add(bias));
 
-    // Apply logic: if outside OR occluded, discard
-    If( outside.or(occluded), () => {
-        itemSize = 0.0; // Shrink to invisible
-        Break(); // Stop processing
-        // discard(); // TSL 'discard' is coming, but changing size/alpha is safe
-    });
-    
-    // Visual tweak: make points brighter if they are closer to scanner?
-    // Let's just keep them flat cyan for that "Lidar" look.
-
-    const material = new THREE.PointsNodeMaterial({
-        color: 0x00ffff,
-        size: 0.05, // Base size
-    });
-
-    // Attach the logic to the color/position nodes or size
-    material.colorNode = colorOutput;
-    
-    // We modify the positionNode or sizeNode to hide things. 
-    // Setting position to NaN or size to 0 hides it.
-    // TSL `positionLocal` is read-only in fragment?
-    // Let's use `sizeNode`.
-    
-    // Logic needs to be in Vertex stage usually for size, but TSL abstracts this.
-    // However, texture sampling (depth) is a Fragment stage operation usually.
-    // But WebGPU allows sampling in Vertex shaders!
-    
-    material.sizeNode = float(0.05); // Default size
-
-    // We inject the logic. Since we sample a texture, ensure the material knows.
-    // We wrap the logic in a node that returns the size.
-    
-    // Redefining the logic block for sizeNode specifically:
-    material.sizeNode = float(0.03).toVar(); // Use a variable we can modify? TSL is functional.
-    
-    // Alternative: Use discard in fragment.
-    // PointsNodeMaterial fragment logic:
-    material.outputNode = vec4(0.0, 1.0, 1.0, 1.0);
-    
-    // Let's do the discard in fragment stage (outputNode).
-    // It's expensive to rasterize everything then discard, but for 100k points on GPU it's fine.
-    
-    // Re-construct logic for Fragment Context:
-    const fragDiscardLogic = () => {
-        If( outside.or(occluded), () => {
-            // Effectively discard
-            Break(); // In a function, this might break the shader execution
-        });
-        return vec4(0.0, 1.0, 1.0, 1.0);
-    };
-
-    // Correct TSL approach for Conditional Output:
-    // If(condition, trueBlock, falseBlock)
-    
-    /* 
-       TSL Discard is weird right now. 
-       Let's try setting Alpha to 0 and enable transparent: false, alphaTest: 0.5 
-    */
-    
+    // We use a variable for alpha so we can modify it in the If block
     const finalAlpha = float(1.0).toVar();
-    
+
+    // If outside OR occluded, set alpha to 0
     If( outside.or(occluded), () => {
         finalAlpha.assign(0.0);
     });
 
+    const material = new THREE.PointsNodeMaterial({
+        color: 0x00ffff,
+        size: 0.05,
+    });
+
+    // Apply color with dynamic alpha
     material.colorNode = vec4(0.0, 1.0, 0.8, finalAlpha);
-    material.alphaTest = 0.5; // Standard cutoff
-    material.transparent = false; // Use discard based on alphaTest
+    
+    // Use alphaTest to discard fragments with 0 alpha
+    material.alphaTest = 0.5; 
+    material.transparent = false; 
 
     return material;
 }
