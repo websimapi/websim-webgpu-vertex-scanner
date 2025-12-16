@@ -13,7 +13,10 @@ let scannerHelper;
 // The objects
 let pointCloudGroup = new THREE.Group(); // The visible scatter plot
 
-// Uniform values for shader
+// Original vertex data (in local space) for visibility filtering
+let basePositions = null;
+
+// Uniform values for shader (kept for potential future use)
 const scannerViewMatrix = new THREE.Matrix4();
 const scannerProjectionMatrix = new THREE.Matrix4();
 
@@ -89,8 +92,12 @@ function processGeometry(geometry) {
     // 1. Create Point Cloud (Scatter Plot)
     const pointGeo = new THREE.BufferGeometry();
     pointGeo.setAttribute('position', geometry.getAttribute('position'));
-    
-    // ShaderMaterial for Raycast Culling
+
+    // Store original positions for visibility filtering
+    const srcAttr = pointGeo.getAttribute('position');
+    basePositions = new Float32Array(srcAttr.array.length);
+    basePositions.set(srcAttr.array);
+
     const pointMat = createRaycastMaterial();
     
     const points = new THREE.Points(pointGeo, pointMat);
@@ -167,10 +174,16 @@ function onWindowResize() {
     renderer.setSize(width, height);
 }
 
-function animate() {
-    requestAnimationFrame(animate);
+const _scannerFrustum = new THREE.Frustum();
+const _projScreenMatrix = new THREE.Matrix4();
+const _tmpLocal = new THREE.Vector3();
+const _tmpWorld = new THREE.Vector3();
 
-    controls.update();
+function updateVisiblePointsFromScanner() {
+    if (!basePositions || pointCloudGroup.children.length === 0) return;
+
+    const points = pointCloudGroup.children[0];
+    const geometry = points.geometry;
 
     // Update scanner matrices
     scannerCamera.updateMatrixWorld();
@@ -179,20 +192,52 @@ function animate() {
     scannerViewMatrix.copy(scannerCamera.matrixWorldInverse);
     scannerProjectionMatrix.copy(scannerCamera.projectionMatrix);
 
-    // Push updated matrices into all point materials
-    pointCloudGroup.traverse((child) => {
-        if (child.isPoints && child.material && child.material.isShaderMaterial) {
-            child.material.uniforms.scannerViewMatrix.value.copy(scannerViewMatrix);
-            child.material.uniforms.scannerProjectionMatrix.value.copy(scannerProjectionMatrix);
+    // Build frustum from scanner camera
+    _projScreenMatrix.multiplyMatrices(scannerProjectionMatrix, scannerViewMatrix);
+    _scannerFrustum.setFromProjectionMatrix(_projScreenMatrix);
+
+    const worldMatrix = pointCloudGroup.matrixWorld;
+
+    // Allocate a buffer to store only the visible vertices
+    const visiblePositions = new Float32Array(basePositions.length);
+    let ptr = 0;
+
+    for (let i = 0; i < basePositions.length; i += 3) {
+        _tmpLocal.set(
+            basePositions[i],
+            basePositions[i + 1],
+            basePositions[i + 2]
+        );
+
+        // Compute world position for frustum test
+        _tmpWorld.copy(_tmpLocal).applyMatrix4(worldMatrix);
+
+        if (_scannerFrustum.containsPoint(_tmpWorld)) {
+            // Keep the original local-space position in the geometry
+            visiblePositions[ptr] = _tmpLocal.x;
+            visiblePositions[ptr + 1] = _tmpLocal.y;
+            visiblePositions[ptr + 2] = _tmpLocal.z;
+            ptr += 3;
         }
-    });
+    }
+
+    // Resize geometry to visible subset
+    const finalPositions = visiblePositions.subarray(0, ptr);
+    geometry.setAttribute('position', new THREE.BufferAttribute(finalPositions, 3));
+    geometry.setDrawRange(0, ptr / 3);
+    geometry.attributes.position.needsUpdate = true;
+}
+
+function animate() {
+    requestAnimationFrame(animate);
+
+    controls.update();
+
+    // Update which vertices are visible from the scanner camera
+    updateVisiblePointsFromScanner();
 
     // Only show helper if we are observing
-    if (activeCamera === observerCamera) {
-        scannerHelper.visible = true;
-    } else {
-        scannerHelper.visible = false;
-    }
+    scannerHelper.visible = (activeCamera === observerCamera);
 
     renderer.render(scene, activeCamera);
 }
