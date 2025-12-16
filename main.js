@@ -145,10 +145,10 @@ function createRaycastMaterial() {
     // 4. Convert NDC (-1 to 1) to UV (0 to 1)
     const screenUV = ndc.xy.mul(0.5).add(0.5);
 
-    // 5. Sample the Depth Texture from the scanner's perspective
-    // Use texture() with only 2 arguments (map, uv). The 3rd argument caused the null error.
-    const depthMap = texture(depthRenderTarget.depthTexture, screenUV);
-    const scannedDepth = depthMap.r; // Depth is in R channel
+    // 5. (Temporarily disabled) Depth Texture sampling from the scanner's perspective
+    // This previously caused a null reference when WebGPU tried to access the depth texture.
+    // const depthMap = texture(depthRenderTarget.depthTexture, screenUV);
+    // const scannedDepth = depthMap.r; // Depth is in R channel
 
     // 6. Calculate the current point's depth in the scanner's range (0..1)
     const currentPointDepth = clipPos.z.div(clipPos.w);
@@ -164,10 +164,13 @@ function createRaycastMaterial() {
         .or(currentPointDepth.lessThan(0.0))
         .or(currentPointDepth.greaterThan(1.0));
 
-    // B. Occlusion Culling
+    // B. (Temporarily disabled) Occlusion Culling
     // If point depth > scanned depth + bias, it's occluded (behind something)
-    const bias = 0.005; // Bias to prevent self-occlusion artifacts
-    const occluded = currentPointDepth.greaterThan(scannedDepth.add(bias));
+    // const bias = 0.005; // Bias to prevent self-occlusion artifacts
+    // const occluded = currentPointDepth.greaterThan(scannedDepth.add(bias));
+
+    // For now, we set occluded to "false" so we only cull by frustum.
+    const occluded = float(0.0).greaterThan(1.0); // always false
 
     // We use a variable for alpha so we can modify it in the If block
     const finalAlpha = float(1.0).toVar();
