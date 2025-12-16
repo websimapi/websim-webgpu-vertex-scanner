@@ -9,6 +9,7 @@ let observerCamera, scannerCamera; // Two cameras
 let controls;
 let activeCamera; // The one currently rendering to screen
 let scannerHelper;
+let isSyncing = true; // Default to real-time mode as requested
 
 // The objects
 let pointCloudGroup = new THREE.Group(); // The visible scatter plot
@@ -77,6 +78,9 @@ function init() {
     window.addEventListener('resize', onWindowResize);
     document.getElementById('toggle-view-btn').addEventListener('click', toggleCamera);
     document.getElementById('file-input').addEventListener('change', handleFileUpload);
+    document.getElementById('sync-toggle').addEventListener('change', (e) => {
+        isSyncing = e.target.checked;
+    });
 }
 
 function loadTestObject() {
@@ -276,11 +280,20 @@ function animate() {
 
     controls.update();
 
+    // Sync Scanner to Observer if enabled and we are not currently controlling the scanner directly
+    if (isSyncing && activeCamera === observerCamera) {
+        scannerCamera.position.copy(observerCamera.position);
+        scannerCamera.quaternion.copy(observerCamera.quaternion);
+        scannerCamera.fov = observerCamera.fov;
+        scannerCamera.aspect = observerCamera.aspect;
+        scannerCamera.updateProjectionMatrix();
+    }
+
     // Update which vertices are visible from the scanner camera
     updateVisiblePointsFromScanner();
 
-    // Only show helper if we are observing
-    scannerHelper.visible = (activeCamera === observerCamera);
+    // Only show helper if we are observing AND NOT syncing (since syncing puts helper on top of us)
+    scannerHelper.visible = (activeCamera === observerCamera) && !isSyncing;
 
     renderer.render(scene, activeCamera);
 }
