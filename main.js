@@ -15,10 +15,19 @@ let pointCloudGroup = new THREE.Group(); // The visible scatter plot
 
 // Original vertex data (in local space) for visibility filtering
 let basePositions = null;
+let baseNormals = null;
 
 // Uniform values for shader (kept for potential future use)
 const scannerViewMatrix = new THREE.Matrix4();
 const scannerProjectionMatrix = new THREE.Matrix4();
+
+// Reusable helpers (moved to top to prevent ReferenceError)
+const _scannerFrustum = new THREE.Frustum();
+const _projScreenMatrix = new THREE.Matrix4();
+const _tmpLocal = new THREE.Vector3();
+const _tmpWorld = new THREE.Vector3();
+const _tmpNormal = new THREE.Vector3();
+const _viewDir = new THREE.Vector3();
 
 function init() {
     const container = document.getElementById('canvas-container');
@@ -94,6 +103,15 @@ function processGeometry(geometry) {
     const srcAttr = pointGeo.getAttribute('position');
     basePositions = new Float32Array(srcAttr.array.length);
     basePositions.set(srcAttr.array);
+
+    // Store normals for backface culling
+    const normAttr = geometry.getAttribute('normal');
+    if (normAttr) {
+        baseNormals = new Float32Array(normAttr.array.length);
+        baseNormals.set(normAttr.array);
+    } else {
+        baseNormals = null;
+    }
 
     const pointMat = createRaycastMaterial();
     
@@ -171,11 +189,6 @@ function onWindowResize() {
     renderer.setSize(width, height);
 }
 
-const _scannerFrustum = new THREE.Frustum();
-const _projScreenMatrix = new THREE.Matrix4();
-const _tmpLocal = new THREE.Vector3();
-const _tmpWorld = new THREE.Vector3();
-
 function updateVisiblePointsFromScanner() {
     if (!basePositions || pointCloudGroup.children.length === 0) return;
 
@@ -194,6 +207,12 @@ function updateVisiblePointsFromScanner() {
     _scannerFrustum.setFromProjectionMatrix(_projScreenMatrix);
 
     const worldMatrix = pointCloudGroup.matrixWorld;
+    // Calculate normal matrix for transforming normals correctly
+    const normalMatrix = new THREE.Matrix3().getNormalMatrix(worldMatrix);
+    
+    // Get scanner position in world space
+    const scannerPos = new THREE.Vector3();
+    scannerCamera.getWorldPosition(scannerPos);
 
     // Allocate a buffer to store only the visible vertices
     const visiblePositions = new Float32Array(basePositions.length);
@@ -210,11 +229,38 @@ function updateVisiblePointsFromScanner() {
         _tmpWorld.copy(_tmpLocal).applyMatrix4(worldMatrix);
 
         if (_scannerFrustum.containsPoint(_tmpWorld)) {
-            // Keep the original local-space position in the geometry
-            visiblePositions[ptr] = _tmpLocal.x;
-            visiblePositions[ptr + 1] = _tmpLocal.y;
-            visiblePositions[ptr + 2] = _tmpLocal.z;
-            ptr += 3;
+            
+            let isVisible = true;
+
+            // Backface Culling
+            if (baseNormals) {
+                // Get normal
+                _tmpNormal.set(
+                    baseNormals[i],
+                    baseNormals[i+1],
+                    baseNormals[i+2]
+                );
+                
+                // Transform normal to world space
+                _tmpNormal.applyMatrix3(normalMatrix);
+
+                // Vector from Point to Scanner
+                _viewDir.subVectors(scannerPos, _tmpWorld);
+
+                // If Dot Product > 0, face is visible. If < 0, it's facing away.
+                // Using 0 as strict cutoff.
+                if (_tmpNormal.dot(_viewDir) <= 0) {
+                    isVisible = false;
+                }
+            }
+
+            if (isVisible) {
+                // Keep the original local-space position in the geometry
+                visiblePositions[ptr] = _tmpLocal.x;
+                visiblePositions[ptr + 1] = _tmpLocal.y;
+                visiblePositions[ptr + 2] = _tmpLocal.z;
+                ptr += 3;
+            }
         }
     }
 
