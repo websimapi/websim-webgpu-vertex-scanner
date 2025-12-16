@@ -17,26 +17,9 @@
             pointer-events: none;
             display: flex;
             flex-direction: column;
-            justify-content: flex-start;
-            align-items: flex-end;
+            justify-content: space-between;
             padding: 20px;
             box-sizing: border-box;
-        }
-
-        #stats-display {
-            position: absolute;
-            top: 20px;
-            left: 20px;
-            background: rgba(0, 0, 0, 0.85);
-            padding: 10px;
-            border-radius: 8px;
-            font-family: monospace;
-            font-size: 14px;
-            color: #eee;
-            border: 1px solid #333;
-            pointer-events: none;
-            min-width: 150px;
-            z-index: 100;
         }
 
         .panel {
@@ -89,10 +72,8 @@
 
         /* Mobile adjustments */
         @media (max-width: 600px) {
-            #ui-layer { justify-content: flex-end; }
-            .panel { width: 100%; max-width: none; border-radius: 12px 12px 0 0; }
+            .panel { width: 100%; max-width: none; }
             h1 { font-size: 1rem; }
-            #stats-display { font-size: 12px; top: 10px; left: 10px; }
         }
     </style>
     <script type="importmap">
@@ -110,17 +91,11 @@
 
     <div id="canvas-container"></div>
 
-    <div id="stats-display">
-        <div><span style="color:#888">FPS:</span> <span id="fps-val">--</span></div>
-        <div><span style="color:#4af">Visible:</span> <span id="vis-val">--</span></div>
-        <div><span style="color:#666">Total:</span> <span id="total-val">--</span></div>
-    </div>
-
     <div id="ui-layer">
         <div class="panel">
-            <h1>WebGPU Point Culling</h1>
-            <p>Points are culled in real-time based on the <b>Scanner Camera</b>.</p>
-            <p>Switch view to control the scanner or observe the result.</p>
+            <h1>WebGPU Raycast Scanner</h1>
+            <p>1. The <b>Scanner Camera</b> (Cyan) determines visibility.</p>
+            <p>2. The <b>Observer Camera</b> lets you inspect the result.</p>
             
             <div class="controls">
                 <div class="control-group">

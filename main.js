@@ -1,40 +1,28 @@
 import * as THREE from 'three';
+import { color, depth, texture, uniform, vec2, vec3, vec4, positionLocal, modelWorldMatrix, float, Break, If } from 'three/tsl';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 
- // --- Global State ---
+// --- Global State ---
 let renderer, scene;
 let observerCamera, scannerCamera; // Two cameras
 let controls;
 let activeCamera; // The one currently rendering to screen
 let scannerHelper;
+let depthRenderTarget;
 
 // The objects
+let solidMeshGroup = new THREE.Group(); // Used for depth calculation (invisible to user)
 let pointCloudGroup = new THREE.Group(); // The visible scatter plot
 
-// Original vertex data (in local space) for visibility filtering
-let basePositions = null;
-let baseNormals = null;
+// Uniforms for TSL
+const scannerViewMatrix = uniform(new THREE.Matrix4());
+const scannerProjectionMatrix = uniform(new THREE.Matrix4());
+const scannerResolution = uniform(new THREE.Vector2());
 
-// Uniform values for shader (kept for potential future use)
-const scannerViewMatrix = new THREE.Matrix4();
-const scannerProjectionMatrix = new THREE.Matrix4();
-
-// Reusable helpers (moved to top to prevent ReferenceError)
-const _scannerFrustum = new THREE.Frustum();
-const _projScreenMatrix = new THREE.Matrix4();
-const _tmpLocal = new THREE.Vector3();
-const _tmpWorld = new THREE.Vector3();
-const _tmpNormal = new THREE.Vector3();
-const _viewDir = new THREE.Vector3();
-
-// Stats globals
-let lastTime = 0;
-let frameCount = 0;
-const fpsElem = document.getElementById('fps-val');
-const visElem = document.getElementById('vis-val');
-const totalElem = document.getElementById('total-val');
+init();
+animate();
 
 function init() {
     const container = document.getElementById('canvas-container');
@@ -77,7 +65,16 @@ function init() {
     dirLight.position.set(5, 10, 7);
     scene.add(dirLight);
 
-    // 6. Initial Test Object
+    // 6. Render Target for Depth Pass
+    // We render the SOLID mesh from the SCANNER camera into this.
+    depthRenderTarget = new THREE.RenderTarget(1024, 1024, {
+        minFilter: THREE.NearestFilter,
+        magFilter: THREE.NearestFilter,
+    });
+    depthRenderTarget.depthTexture = new THREE.DepthTexture(1024, 1024);
+    depthRenderTarget.depthTexture.type = THREE.FloatType;
+
+    // 7. Initial Test Object
     loadTestObject();
 
     // 8. Event Listeners
@@ -94,51 +91,99 @@ function loadTestObject() {
 // Convert Geometry to Scatter Plot + Solid Occluder
 function processGeometry(geometry) {
     // Clear old objects
+    solidMeshGroup.clear();
     pointCloudGroup.clear();
     
     // Ensure we are not adding duplicates if this function is called multiple times
+    scene.remove(solidMeshGroup);
     scene.remove(pointCloudGroup);
 
     // Center geometry
     geometry.center();
 
-    // 1. Create Point Cloud (Scatter Plot)
+    // 1. Create Solid Mesh (Occluder)
+    // This is rendered to the depth map but NOT the screen
+    const solidMat = new THREE.MeshBasicMaterial({ color: 0xffffff }); 
+    const solidMesh = new THREE.Mesh(geometry, solidMat);
+    solidMeshGroup.add(solidMesh);
+    
+    scene.add(solidMeshGroup);
+    solidMeshGroup.visible = false; 
+
+    // 2. Create Point Cloud (Scatter Plot)
     const pointGeo = new THREE.BufferGeometry();
-
-    // Store original positions for visibility filtering
-    const srcAttr = geometry.getAttribute('position');
-    basePositions = new Float32Array(srcAttr.array.length);
-    basePositions.set(srcAttr.array);
-
-    // Store normals for backface culling
-    const normAttr = geometry.getAttribute('normal');
-    if (normAttr) {
-        baseNormals = new Float32Array(normAttr.array.length);
-        baseNormals.set(normAttr.array);
-    } else {
-        baseNormals = null;
-    }
-
-    // Create a dynamic buffer for the visible points
-    const positionAttribute = new THREE.BufferAttribute(new Float32Array(basePositions.length), 3);
-    positionAttribute.setUsage(THREE.DynamicDrawUsage);
-    pointGeo.setAttribute('position', positionAttribute);
-
+    pointGeo.setAttribute('position', geometry.getAttribute('position'));
+    
+    // TSL Material for Raycast Culling
     const pointMat = createRaycastMaterial();
     
     const points = new THREE.Points(pointGeo, pointMat);
-    points.frustumCulled = false; // Disable frustum culling as we manipulate points manually
-    pointGeo.setDrawRange(0, 0); // Start hidden until first update
     pointCloudGroup.add(points);
     scene.add(pointCloudGroup);
 }
 
 function createRaycastMaterial() {
-    const material = new THREE.PointsMaterial({
-        color: 0x00ffff,
-        size: 0.03,
-        sizeAttenuation: true
+    // --- TSL Shader Logic ---
+    
+    // 1. Get current world position of the point
+    // We use manual calculation (Model Matrix * Local Position) to be safe and explicit
+    const worldPos = modelWorldMatrix.mul(vec4(positionLocal, 1.0));
+
+    // 2. Project this world position into the SCANNER'S clip space
+    // View Space relative to scanner
+    const viewPos = scannerViewMatrix.mul(worldPos); 
+    // Clip Space relative to scanner
+    const clipPos = scannerProjectionMatrix.mul(viewPos);
+
+    // 3. Perspective Divide to get NDC
+    const ndc = clipPos.xyz.div(clipPos.w);
+
+    // 4. Convert NDC (-1 to 1) to UV (0 to 1)
+    const screenUV = ndc.xy.mul(0.5).add(0.5);
+
+    // 5. Sample the Depth Texture from the scanner's perspective
+    // Remove explicit LOD to prevent issues with DepthTexture
+    const depthMap = texture(depthRenderTarget.depthTexture, screenUV);
+    const scannedDepth = depthMap.r; // Depth is in R channel
+
+    // 6. Calculate the current point's depth in the scanner's range (0..1)
+    const currentPointDepth = clipPos.z.div(clipPos.w);
+
+    // 7. Visibility Logic
+    // Conditions to HIDE the point:
+    
+    // A. Outside the scanner's field of view
+    const outside = screenUV.x.lessThan(0.0)
+        .or(screenUV.x.greaterThan(1.0))
+        .or(screenUV.y.lessThan(0.0))
+        .or(screenUV.y.greaterThan(1.0))
+        .or(currentPointDepth.lessThan(0.0))
+        .or(currentPointDepth.greaterThan(1.0));
+
+    // B. Occlusion Culling
+    // If point depth > scanned depth + bias, it's occluded (behind something)
+    const bias = 0.005; // Bias to prevent self-occlusion artifacts
+    const occluded = currentPointDepth.greaterThan(scannedDepth.add(bias));
+
+    // We use a variable for alpha so we can modify it in the If block
+    const finalAlpha = float(1.0).toVar();
+
+    // If outside OR occluded, set alpha to 0
+    If( outside.or(occluded), () => {
+        finalAlpha.assign(0.0);
     });
+
+    const material = new THREE.PointsNodeMaterial({
+        color: 0x00ffff,
+        size: 0.05,
+    });
+
+    // Apply color with dynamic alpha
+    material.colorNode = vec4(0.0, 1.0, 0.8, finalAlpha);
+    
+    // Use alphaTest to discard fragments with 0 alpha
+    material.alphaTest = 0.5; 
+    material.transparent = false; 
 
     return material;
 }
@@ -179,7 +224,7 @@ function toggleCamera() {
         activeCamera = scannerCamera;
         controls.object = scannerCamera;
         scannerHelper.visible = false;
-        document.getElementById('status').innerText = "Viewing: Scanner Camera";
+        document.getElementById('status').innerText = "Viewing: Scanner Camera (Source)";
     } else {
         activeCamera = observerCamera;
         controls.object = observerCamera;
@@ -202,121 +247,42 @@ function onWindowResize() {
     renderer.setSize(width, height);
 }
 
-function updateVisiblePoints(camera) {
-    if (!basePositions || pointCloudGroup.children.length === 0) return;
-
-    const points = pointCloudGroup.children[0];
-    const geometry = points.geometry;
-
-    // Update camera matrices
-    camera.updateMatrixWorld();
-    camera.updateProjectionMatrix();
-
-    // Build frustum from active camera
-    _projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-    _scannerFrustum.setFromProjectionMatrix(_projScreenMatrix);
-
-    const worldMatrix = pointCloudGroup.matrixWorld;
-    // Calculate normal matrix for transforming normals correctly
-    const normalMatrix = new THREE.Matrix3().getNormalMatrix(worldMatrix);
-    
-    // Get camera position in world space
-    const camPos = new THREE.Vector3();
-    camera.getWorldPosition(camPos);
-
-    // Update the existing position attribute
-    const posAttribute = geometry.attributes.position;
-    const outPositions = posAttribute.array;
-    let ptr = 0;
-
-    for (let i = 0; i < basePositions.length; i += 3) {
-        _tmpLocal.set(
-            basePositions[i],
-            basePositions[i + 1],
-            basePositions[i + 2]
-        );
-
-        // Compute world position for frustum test
-        _tmpWorld.copy(_tmpLocal).applyMatrix4(worldMatrix);
-
-        if (_scannerFrustum.containsPoint(_tmpWorld)) {
-            
-            let isVisible = true;
-
-            // Backface Culling
-            if (baseNormals) {
-                // Get normal
-                _tmpNormal.set(
-                    baseNormals[i],
-                    baseNormals[i+1],
-                    baseNormals[i+2]
-                );
-                
-                // Transform normal to world space
-                _tmpNormal.applyMatrix3(normalMatrix);
-
-                // Vector from Point to Camera
-                _viewDir.subVectors(camPos, _tmpWorld);
-
-                // If Dot Product > 0, face is visible. If < 0, it's facing away.
-                if (_tmpNormal.dot(_viewDir) <= 0) {
-                    isVisible = false;
-                }
-            }
-
-            if (isVisible) {
-                // Keep the original local-space position in the geometry
-                outPositions[ptr] = _tmpLocal.x;
-                outPositions[ptr + 1] = _tmpLocal.y;
-                outPositions[ptr + 2] = _tmpLocal.z;
-                ptr += 3;
-            }
-        }
-    }
-
-    // Update range and flag
-    const count = ptr / 3;
-    geometry.setDrawRange(0, count);
-    posAttribute.needsUpdate = true;
-
-    // Update UI Stats (Vertex count)
-    if (visElem && totalElem) {
-        visElem.innerText = count.toLocaleString();
-        totalElem.innerText = (basePositions.length / 3).toLocaleString();
-    }
-}
-
 function animate() {
     requestAnimationFrame(animate);
 
     controls.update();
 
-    // Update scanner matrices if it's not the active one (so it updates even when observing)
-    if (activeCamera !== scannerCamera) {
-        scannerCamera.updateMatrixWorld();
-    }
+    // --- Step 1: Update Scanner Matrices for TSL ---
+    scannerCamera.updateMatrixWorld();
+    scannerCamera.updateProjectionMatrix();
 
-    // Update which vertices are visible from the SCANNER camera always
-    updateVisiblePoints(scannerCamera);
+    scannerViewMatrix.value.copy(scannerCamera.matrixWorldInverse);
+    scannerProjectionMatrix.value.copy(scannerCamera.projectionMatrix);
 
-    // Only show helper if we are observing (shows the OTHER camera)
-    scannerHelper.visible = (activeCamera === observerCamera);
-    if (scannerHelper.visible) scannerHelper.update();
+    // --- Step 2: Render Depth Pass ---
+    // Render the SOLID mesh (occluder) from the SCANNER'S point of view
+    // to generate the depth map.
+    
+    solidMeshGroup.visible = true;
+    pointCloudGroup.visible = false;
+    scannerHelper.visible = false; // Hide helper in depth map
 
-    // FPS Counter
-    const now = performance.now();
-    frameCount++;
-    if (now >= lastTime + 1000) {
-        const fps = Math.round((frameCount * 1000) / (now - lastTime));
-        if (fpsElem) fpsElem.innerText = fps;
-        frameCount = 0;
-        lastTime = now;
+    // Save original settings
+    const currentRenderTarget = renderer.getRenderTarget();
+    
+    renderer.setRenderTarget(depthRenderTarget);
+    renderer.render(scene, scannerCamera);
+    renderer.setRenderTarget(currentRenderTarget);
+
+    // --- Step 3: Render Main Scene ---
+    solidMeshGroup.visible = false;
+    pointCloudGroup.visible = true;
+    
+    // Only show helper if we are observing
+    if(activeCamera === observerCamera) {
+        scannerHelper.visible = true;
     }
 
     renderer.render(scene, activeCamera);
 }
-
-// Call init and animate only after all constants and functions are defined
-init();
-animate();
 
